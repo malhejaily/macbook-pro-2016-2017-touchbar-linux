@@ -1,0 +1,235 @@
+# Troubleshooting
+
+Start with the diagnostic. It is read-only and needs no root:
+
+```
+./tools/t1-check.sh
+```
+
+Each `[FAIL]` line names the scenario and points to a section below.
+
+## Contents
+
+- [The bar is dark and the package is not installed](#the-bar-is-dark-and-the-package-is-not-installed)
+- [`lsusb` shows "Recovery Mode"](#lsusb-shows-recovery-mode)
+- [The bar stays dark](#the-bar-stays-dark)
+- [Fn does not switch to the function keys](#fn-does-not-switch-to-the-function-keys)
+- [It stopped working after a kernel update](#it-stopped-working-after-a-kernel-update)
+- [The build fails](#the-build-fails)
+- [The bar switches off by itself](#the-bar-switches-off-by-itself)
+- [Automatic screen brightness stopped working](#automatic-screen-brightness-stopped-working)
+- [Collecting information for a bug report](#collecting-information-for-a-bug-report)
+
+## The bar is dark and the package is not installed
+
+`lsusb | grep 05ac` shows `05ac:8600 … iBridge`. The T1 is healthy and waiting
+for a driver to tell it what to display. Install the package as described in
+the [README](../README.md#install).
+
+## `lsusb` shows "Recovery Mode"
+
+`05ac:1281 Apple Mobile Device [Recovery Mode]` means the T1 has no working
+firmware. Installing or reinstalling this package cannot help. Follow
+[`T1-FIRMWARE-RECOVERY.md`](T1-FIRMWARE-RECOVERY.md).
+
+## The bar stays dark
+
+The package is installed and the T1 is healthy, but nothing lights up.
+
+**1. Are the modules loaded?**
+
+```
+lsmod | grep appletb
+```
+
+If not, load them and look at the kernel log:
+
+```
+sudo modprobe hid-appletb-bl
+sudo modprobe hid-appletb-kbd
+sudo dmesg | grep -i appletb
+```
+
+**2. Which driver holds each interface?**
+
+```
+for h in /sys/bus/hid/devices/*05AC:8600*; do
+    echo "$(basename $h) -> $(basename $(readlink $h/driver))"
+done
+```
+
+Expected:
+
+```
+0003:05AC:8600.0003 -> hid-appletb-kbd
+0003:05AC:8600.0004 -> hid-appletb-bl
+```
+
+If `…8600.0004` is bound to **`hid-sensor-hub`**, that driver loaded first and
+took the interface that carries the Touch Bar's display control. Hand it over
+by hand (use the device name from your output):
+
+```
+dev=0003:05AC:8600.0004
+echo $dev | sudo tee /sys/bus/hid/drivers/hid-sensor-hub/unbind
+echo $dev | sudo tee /sys/bus/hid/drivers/hid-appletb-bl/bind
+sudo modprobe -r hid-appletb-kbd && sudo modprobe hid-appletb-kbd
+```
+
+If that lights the bar, the load-order rule is not taking effect at boot.
+Check that it is installed and that the initramfs contains it:
+
+```
+cat /etc/modprobe.d/t1-touchbar.conf
+sudo lsinitrd | grep -E 'hid-appletb|t1-touchbar'      # Fedora (dracut)
+```
+
+Then rebuild the initramfs and reboot:
+
+```
+sudo dracut -f                 # Fedora
+sudo update-initramfs -u       # Debian, Ubuntu
+sudo mkinitcpio -P             # Arch
+```
+
+**3. Is the installed driver the patched one?**
+
+```
+modinfo hid_appletb_kbd | grep -i 8600
+```
+
+No output means `modprobe` is picking up your distribution's unpatched in-tree
+module. Run `./install.sh` again, then check `modinfo -n hid_appletb_kbd`: the
+path should be under `extra/` or `updates/`, not `kernel/drivers/hid/`.
+
+**4. Is the backlight simply off?**
+
+```
+cat /sys/class/backlight/appletb_backlight/brightness
+echo 2 | sudo tee /sys/class/backlight/appletb_backlight/brightness
+cat /sys/bus/hid/drivers/hid-appletb-kbd/*05AC:8600*/mode      # 3 means "off"
+```
+
+## Fn does not switch to the function keys
+
+The bar shows the media keys and they work, but holding Fn changes nothing.
+
+**Cause 1: a key remapper has grabbed the keyboard.** Tools such as keyd,
+kmonad, kanata, xremap and the interception tools take exclusive ownership of
+the keyboard so they can rewrite its events. While a keyboard is grabbed, the
+kernel delivers its events only to the grabbing program, so the Touch Bar
+driver never sees the Fn key.
+
+Test it by stopping the remapper for a moment:
+
+```
+sudo systemctl stop keyd      # or whichever tool you use
+```
+
+If Fn now works, your options are:
+
+- do without the remapper;
+- exclude the internal keyboard ("Apple SPI Keyboard") from the remapper's
+  configuration and apply it only to external keyboards;
+- for simple one-to-one remaps such as Caps Lock to Esc, use a method that
+  does not grab the device, for example a udev `hwdb` keymap or your desktop's
+  keyboard options;
+- set `options hid-appletb-kbd mode=1` to show the function keys permanently,
+  and give up the media keys on the bar.
+
+**Cause 2: the driver is not attached to the internal keyboard.**
+
+```
+grep -A4 'Name="Apple SPI Keyboard"' /proc/bus/input/devices | grep Handlers
+```
+
+The line must contain `tbkbd`. If it does not, the installed
+`hid-appletb-kbd` lacks patch 0002, or the internal keyboard is not driven by
+`applespi`. Reinstall with `./install.sh` and check again.
+
+**Cause 3: the Fn switch is turned off.**
+
+```
+cat /sys/module/hid_appletb_kbd/parameters/fntoggle      # must be Y
+```
+
+## It stopped working after a kernel update
+
+DKMS rebuilds the drivers for each new kernel. That build needs to download
+the matching kernel source, so it fails without network access.
+
+```
+dkms status                       # is t1-touchbar "installed" for the running kernel?
+sudo dkms autoinstall             # rebuild for the running kernel, with network up
+sudo reboot
+```
+
+If the build fails, see the next section.
+
+## The build fails
+
+Read the build log. DKMS prints its path when a build fails; it is normally:
+
+```
+sudo cat /var/lib/dkms/t1-touchbar/0.1.0/build/make.log
+```
+
+Messages from `prepare.sh` (the download and patch step) are in that log too.
+Running the step by hand shows them directly:
+
+```
+sudo /usr/src/t1-touchbar-0.1.0/prepare.sh $(uname -r)
+```
+
+| Message | Cause and fix |
+|---|---|
+| `prepare.sh: checksum mismatch or not listed for linux-X.Y.Z.tar.xz` | kernel.org has no tarball with that exact version. Your distribution's kernel release string does not match an upstream release. Set `T1TB_KSRC_VERSION` to the upstream version your kernel is based on. |
+| `prepare.sh: cannot derive an upstream version …` | Same cause, same fix. |
+| `curl: (6) Could not resolve host` | No network during the build. Connect and run `sudo dkms autoinstall`. |
+| `prepare.sh: linux-X.Y.Z has no hid-appletb drivers; this kernel is too old` | The kernel predates the in-tree Touch Bar drivers. Use a newer kernel. |
+| `patch: **** … FAILED` or `Hunk … FAILED` | The in-tree drivers changed in a newer kernel and the patches need updating. Please open an issue with your kernel version. |
+| Compiler errors in `hid-appletb-*.c` | The kernel headers do not match the downloaded source (for example a heavily patched distribution kernel). Please open an issue. |
+
+To pass `T1TB_KSRC_VERSION` to DKMS:
+
+```
+sudo env T1TB_KSRC_VERSION=6.12.9 dkms build -m t1-touchbar -v 0.1.0 --force
+sudo dkms install -m t1-touchbar -v 0.1.0 --force
+```
+
+## The bar switches off by itself
+
+That is the automatic dimming: after 60 seconds without keyboard or trackpad
+activity the bar dims, and 15 seconds later it switches off. Any key press or
+trackpad touch wakes it. To change or disable it:
+
+```
+echo N   | sudo tee /sys/module/hid_appletb_kbd/parameters/autodim
+echo 300 | sudo tee /sys/module/hid_appletb_kbd/parameters/dim_timeout
+```
+
+To make it permanent, put `options hid-appletb-kbd autodim=N` in a file under
+`/etc/modprobe.d/`.
+
+## Automatic screen brightness stopped working
+
+This is a known limitation, not a fault. The ambient light sensor shares a HID
+interface with the Touch Bar's display control, and this package gives that
+interface to `hid-appletb-bl`. See [Limitations](../README.md#limitations).
+
+To get the sensor back you have to give up the Touch Bar: `./install.sh --remove`.
+
+## Collecting information for a bug report
+
+Please include the output of:
+
+```
+./tools/t1-check.sh
+uname -r
+cat /sys/class/dmi/id/product_name
+dkms status
+sudo dmesg | grep -iE 'appletb|ibridge|05ac'
+```
+
+Check the output for serial numbers before you post it. `dmesg` prints the
+T1's serial number on the line that starts with `SerialNumber:`; remove it.

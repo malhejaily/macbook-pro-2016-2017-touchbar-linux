@@ -1,0 +1,49 @@
+Subject: [PATCH 1/2] HID: appletb: add the T1 iBridge (05ac:8600)
+
+The Touch Bar of the 2016/2017 MacBook Pros is driven by the Apple T1,
+which shows up as the USB device 05ac:8600 "iBridge". Its HID interfaces
+carry the same controls the T2 drivers already use:
+
+ - keyboard interface: output report with usage 0x00ff0004 (Touch Bar mode)
+ - sensor/vendor interface: feature report with usages 0xff120020 and
+   0xff120021 (display/backlight control)
+
+Both drivers look their fields up by usage and return -ENODEV on the
+interface that lacks them, so adding the device ID is enough.
+
+Tested on MacBookPro14,2, kernel 7.3.8.
+
+SPDX-License-Identifier: GPL-2.0-only
+---
+--- a/drivers/hid/hid-ids.h
++++ b/drivers/hid/hid-ids.h
+@@ -199,6 +199,7 @@
+ #define USB_DEVICE_ID_APPLE_IRCONTROL4	0x8242
+ #define USB_DEVICE_ID_APPLE_IRCONTROL5	0x8243
+ #define USB_DEVICE_ID_APPLE_TOUCHBAR_BACKLIGHT 0x8102
++#define USB_DEVICE_ID_APPLE_IBRIDGE 0x8600
+ #define USB_DEVICE_ID_APPLE_TOUCHBAR_DISPLAY 0x8302
+ 
+ #define USB_VENDOR_ID_ASETEK			0x2433
+--- a/drivers/hid/hid-appletb-bl.c
++++ b/drivers/hid/hid-appletb-bl.c
+@@ -186,6 +186,8 @@
+ static const struct hid_device_id appletb_bl_hid_ids[] = {
+ 	/* MacBook Pro's 2018, 2019, with T2 chip: iBridge DFR Brightness */
+ 	{ HID_USB_DEVICE(USB_VENDOR_ID_APPLE, USB_DEVICE_ID_APPLE_TOUCHBAR_BACKLIGHT) },
++	/* MacBook Pro 2016, 2017 with T1 chip: iBridge, display control interface */
++	{ HID_USB_DEVICE(USB_VENDOR_ID_APPLE, USB_DEVICE_ID_APPLE_IBRIDGE) },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(hid, appletb_bl_hid_ids);
+--- a/drivers/hid/hid-appletb-kbd.c
++++ b/drivers/hid/hid-appletb-kbd.c
+@@ -504,6 +504,8 @@
+ static const struct hid_device_id appletb_kbd_hid_ids[] = {
+ 	/* MacBook Pro's 2018, 2019, with T2 chip: iBridge Display */
+ 	{ HID_USB_DEVICE(USB_VENDOR_ID_APPLE, USB_DEVICE_ID_APPLE_TOUCHBAR_DISPLAY) },
++	/* MacBook Pro 2016, 2017 with T1 chip: iBridge, Touch Bar keyboard interface */
++	{ HID_USB_DEVICE(USB_VENDOR_ID_APPLE, USB_DEVICE_ID_APPLE_IBRIDGE) },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(hid, appletb_kbd_hid_ids);

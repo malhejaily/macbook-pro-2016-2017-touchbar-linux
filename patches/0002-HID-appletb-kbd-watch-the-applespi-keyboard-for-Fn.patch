@@ -1,0 +1,50 @@
+Subject: [PATCH 2/2] HID: appletb-kbd: watch the applespi keyboard for Fn
+
+hid-appletb-kbd switches between the media and function key layouts when
+Fn is pressed on the internal keyboard, but it only attaches its input
+handler to Apple USB keyboards. On T1 MacBook Pros the internal keyboard
+and trackpad are SPI devices (applespi, BUS_SPI), so Fn never reached the
+driver. Match them as well.
+
+Note: a userspace tool that grabs the keyboard exclusively (EVIOCGRAB,
+for example keyd) hides Fn from this handler.
+
+Tested on MacBookPro14,2, kernel 7.3.8.
+
+SPDX-License-Identifier: GPL-2.0-only
+---
+--- a/drivers/hid/hid-appletb-kbd.c
++++ b/drivers/hid/hid-appletb-kbd.c
+@@ -359,6 +359,21 @@
+ 		.keybit = { [BIT_WORD(BTN_TOUCH)] = BIT_MASK(BTN_TOUCH) },
+ 		.driver_info = APPLETB_DEVID_TRACKPAD,
+ 	},
++	/* T1 MacBook Pros: internal keyboard and trackpad are on SPI (applespi) */
++	{
++		.flags = INPUT_DEVICE_ID_MATCH_BUS |
++			INPUT_DEVICE_ID_MATCH_KEYBIT,
++		.bustype = BUS_SPI,
++		.keybit = { [BIT_WORD(KEY_FN)] = BIT_MASK(KEY_FN) },
++		.driver_info = APPLETB_DEVID_KEYBOARD,
++	},
++	{
++		.flags = INPUT_DEVICE_ID_MATCH_BUS |
++			INPUT_DEVICE_ID_MATCH_KEYBIT,
++		.bustype = BUS_SPI,
++		.keybit = { [BIT_WORD(BTN_TOUCH)] = BIT_MASK(BTN_TOUCH) },
++		.driver_info = APPLETB_DEVID_TRACKPAD,
++	},
+ 	{ }
+ };
+ 
+@@ -367,6 +382,10 @@
+ {
+ 	struct device *dev = &inp_dev->dev;
+ 
++	/* T1 MacBook Pros: the applespi keyboard and trackpad are always internal */
++	if (inp_dev->id.bustype == BUS_SPI)
++		return inp_dev->name && !strncmp(inp_dev->name, "Apple SPI ", 10);
++
+ 	/* in kernel: dev && !is_usb_device(dev) */
+ 	while (dev && !(dev->type && dev->type->name &&
+ 			!strcmp(dev->type->name, "usb_device")))

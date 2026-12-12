@@ -1,0 +1,255 @@
+# macbook-pro-2016-2017-touchbar-linux
+
+Linux support for the Touch Bar of the 2016 and 2017 MacBook Pros, the models
+whose Touch Bar is driven by the Apple **T1** chip.
+
+The Linux kernel already has Touch Bar drivers (`hid-appletb-kbd` and
+`hid-appletb-bl`), but they only recognise the later **T2** chip. This project
+adds two small patches for the T1 and packages the result with DKMS, so the
+drivers are built for your kernel and rebuilt on every kernel update.
+
+| | |
+|---|---|
+| **What works** | Touch Bar lights up; media and brightness keys; Esc and F1–F12 while Fn is held; automatic dimming; mode and brightness control from sysfs |
+| **What does not** | Ambient light sensor (see [Limitations](#limitations)); Touch ID; custom graphics on the bar |
+| **Tested on** | MacBookPro14,2 (13-inch, 2017), Fedora 45, kernel 7.3.8 |
+| **Expected to work, untested** | MacBookPro13,2, 13,3 and 14,3; other distributions with DKMS |
+| **License** | GPL-2.0 |
+
+The FaceTime camera on these models is also connected through the T1. It needs
+no driver from this project: once the T1 is healthy, the standard `uvcvideo`
+driver handles it.
+
+## Contents
+
+- [Which scenario are you in?](#which-scenario-are-you-in)
+- [Requirements](#requirements)
+- [Install](#install)
+- [Verify](#verify)
+- [Using the Touch Bar](#using-the-touch-bar)
+- [Uninstall](#uninstall)
+- [Limitations](#limitations)
+- [How it works](#how-it-works)
+- [Credits and license](#credits-and-license)
+
+More detail is in [`docs/`](docs):
+
+- [`T1-FIRMWARE-RECOVERY.md`](docs/T1-FIRMWARE-RECOVERY.md): what to do when the T1 is stuck in recovery mode
+- [`TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md): symptoms, causes and fixes
+- [`HOW-IT-WORKS.md`](docs/HOW-IT-WORKS.md): the hardware, the patches and the packaging
+
+## Which scenario are you in?
+
+Run this first. It changes nothing and needs no root:
+
+```
+lsusb | grep 05ac
+```
+
+Or run the bundled diagnostic, which checks the same thing and more:
+
+```
+./tools/t1-check.sh
+```
+
+| | What you see | What it means | What to do |
+|---|---|---|---|
+| **A** | `05ac:8600 Apple, Inc. iBridge`, Touch Bar dark | The T1 is healthy. Only the driver is missing. | [Install](#install) this package. |
+| **B** | `05ac:1281 Apple Mobile Device [Recovery Mode]` | The T1 has no working firmware. The Touch Bar and the camera are both dead. **No driver can fix this.** | Restore the firmware with macOS: [`T1-FIRMWARE-RECOVERY.md`](docs/T1-FIRMWARE-RECOVERY.md). Then you are in scenario A. |
+| **C** | No Apple iBridge device at all | Not a T1 Mac, or a hardware fault. | This project cannot help. |
+| **D** | `05ac:8102` and `05ac:8302` | A T2 Mac (2018 or later). | You do not need this package. The in-tree drivers already support the T2; see the [t2linux](https://t2linux.org) project. |
+| **E** | Bar works, but holding Fn does not show F1–F12 | A key remapper (keyd, kmonad, kanata, …) has grabbed the keyboard and hides Fn from the driver. | [`TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md#fn-does-not-switch-to-the-function-keys) |
+| **F** | Package installed, bar still dark | Another driver claimed the T1's control interface first, or the modules did not load. | [`TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md#the-bar-stays-dark) |
+| **G** | Bar stopped working after a kernel update | DKMS could not rebuild the drivers (no network, or the patches no longer apply). | [`TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md#it-stopped-working-after-a-kernel-update) |
+
+> **Before you install Linux on one of these Macs:** keep macOS, or at least a
+> small macOS partition. In our case the T1 ended up in recovery mode
+> (scenario B) after macOS was removed from the disk completely, and macOS was
+> the only way we found to bring it back.
+
+## Requirements
+
+- A T1 MacBook Pro (see the table above) with the T1 in the healthy state
+  (scenario A).
+- A kernel that contains the in-tree Touch Bar drivers. They were added in the
+  6.15 development cycle as far as we know; `prepare.sh` stops with a clear
+  message if your kernel's source does not have them. Tested with 7.3.8 only.
+- `dkms`, the kernel headers for your running kernel, `make`, `gcc`, `patch`,
+  `curl`, `tar` and `xz`.
+- Network access during the build. The build downloads the kernel source that
+  matches your kernel (about 155 MB, once per kernel version) from
+  `cdn.kernel.org` and checks it against kernel.org's published SHA-256 list.
+
+Fedora:
+
+```
+sudo dnf install dkms kernel-devel-$(uname -r) make gcc patch curl tar xz
+```
+
+Debian and Ubuntu (untested):
+
+```
+sudo apt install dkms linux-headers-$(uname -r) build-essential patch curl xz-utils
+```
+
+Arch (untested):
+
+```
+sudo pacman -S dkms linux-headers base-devel curl
+```
+
+## Install
+
+```
+git clone https://github.com/malhejaily/macbook-pro-2016-2017-touchbar-linux.git
+cd macbook-pro-2016-2017-touchbar-linux
+./install.sh
+sudo reboot
+```
+
+`install.sh` asks for your password through `sudo`. It:
+
+1. copies the package to `/usr/src/t1-touchbar-0.1.0`;
+2. installs `/etc/modprobe.d/t1-touchbar.conf` (a module load-order rule);
+3. runs `dkms add`, `dkms build` and `dkms install`.
+
+DKMS then rebuilds the drivers automatically whenever a new kernel is
+installed.
+
+If your distribution's kernel release string does not start with the upstream
+version (for example some Debian kernels), tell the build which source to use:
+
+```
+sudo env T1TB_KSRC_VERSION=6.12.9 dkms build -m t1-touchbar -v 0.1.0
+```
+
+## Verify
+
+After the reboot:
+
+```
+./tools/t1-check.sh
+```
+
+A healthy system prints `[ ok ]` on every line. By hand, the same checks are:
+
+```
+# both interfaces of the iBridge are bound to our drivers
+for h in /sys/bus/hid/devices/*05AC:8600*; do
+    echo "$(basename $h) -> $(basename $(readlink $h/driver))"
+done
+# expected:  ...8600.0003 -> hid-appletb-kbd
+#            ...8600.0004 -> hid-appletb-bl
+
+cat /sys/class/backlight/appletb_backlight/brightness     # 2 = on
+```
+
+Then look at the bar: it shows media and brightness keys, and switches to Esc
+and F1–F12 while you hold Fn.
+
+## Using the Touch Bar
+
+### Modes
+
+| Mode | Shows |
+|---|---|
+| `0` | Esc only |
+| `1` | Esc and F1–F12 |
+| `2` | Esc, brightness and media keys (default) |
+| `3` | Off |
+
+Holding **Fn** switches between modes 1 and 2 for as long as it is held.
+
+Change the mode at runtime (replace the device name with yours; it is the
+`...8600.0003` entry):
+
+```
+echo 1 | sudo tee /sys/bus/hid/drivers/hid-appletb-kbd/*05AC:8600*/mode
+```
+
+### Options
+
+Set these in a file such as `/etc/modprobe.d/t1-touchbar-options.conf`, then
+reboot:
+
+```
+# function keys by default, media keys while Fn is held
+options hid-appletb-kbd mode=1
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `hid-appletb-kbd mode` | `2` | Mode at start-up (table above) |
+| `hid-appletb-kbd fntoggle` | `Y` | Fn switches between function and media keys |
+| `hid-appletb-kbd autodim` | `Y` | Dim, then switch off, when idle |
+| `hid-appletb-kbd dim_timeout` | `60` | Seconds of inactivity before the bar dims |
+| `hid-appletb-kbd idle_timeout` | `15` | Seconds after dimming before the bar switches off |
+| `hid-appletb-bl brightness` | `2` | Brightness at start-up: `0` off, `1` dim, `2` on |
+
+`fntoggle`, `autodim` and the two timeouts can also be changed at runtime in
+`/sys/module/hid_appletb_kbd/parameters/`.
+
+### Brightness
+
+```
+echo 1 | sudo tee /sys/class/backlight/appletb_backlight/brightness   # 0 off, 1 dim, 2 on
+```
+
+Any key press or trackpad touch wakes the bar after it has dimmed.
+
+## Uninstall
+
+```
+./install.sh --remove
+sudo reboot
+```
+
+This removes the DKMS package, the modules and the modprobe rule. The download
+cache in `/var/cache/t1-touchbar` can be deleted by hand.
+
+## Limitations
+
+- **Ambient light sensor.** On the T1, the light sensor and the Touch Bar's
+  display control share one HID interface, and only one driver can own it.
+  With this package installed, `hid-appletb-bl` owns it and the sensor is not
+  available, so automatic screen brightness does not work.
+- **Touch ID** is not supported. Nothing in this project touches it.
+- **No custom graphics.** The T1 draws the bar itself; the host can only pick
+  one of the built-in layouts listed under [Modes](#modes).
+- **Key remappers that grab the keyboard** (keyd and similar) stop the Fn
+  switch from working. See
+  [`TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md#fn-does-not-switch-to-the-function-keys).
+- **Tested on one machine.** Reports from the other T1 models, other
+  distributions and other kernel versions are welcome.
+- **Suspend and resume** have not been tested.
+
+## How it works
+
+Two patches on top of the in-tree drivers of your kernel:
+
+1. [`0001`](patches/0001-HID-appletb-add-the-T1-iBridge.patch) adds the T1's
+   USB ID (`05ac:8600`) to `hid-appletb-kbd` and `hid-appletb-bl`. The T1
+   exposes the same HID controls as the T2, so no other change is needed to
+   light the bar and make its keys work.
+2. [`0002`](patches/0002-HID-appletb-kbd-watch-the-applespi-keyboard-for-Fn.patch)
+   makes `hid-appletb-kbd` watch the internal SPI keyboard (`applespi`) for the
+   Fn key. The in-tree driver only watches Apple USB keyboards, which is what
+   T2 Macs have.
+
+A `modprobe` rule makes `hid-appletb-bl` load before `hid-sensor-hub`, which
+would otherwise claim the shared interface.
+
+[`HOW-IT-WORKS.md`](docs/HOW-IT-WORKS.md) has the details, including the HID
+report descriptors of the T1.
+
+## Credits and license
+
+The Touch Bar drivers are part of the Linux kernel and were written by Ronald
+Tschalär, Kerem Karabay and Aditya Garg (see `MODULE_AUTHOR` in the driver
+sources). This project only adds T1 support and packaging on top of their work.
+
+Everything in this repository is licensed under the GNU General Public
+License, version 2. See [`LICENSE`](LICENSE).
+
+Apple, MacBook Pro, Touch Bar, Touch ID and FaceTime are trademarks of Apple
+Inc. This project is not affiliated with or endorsed by Apple.

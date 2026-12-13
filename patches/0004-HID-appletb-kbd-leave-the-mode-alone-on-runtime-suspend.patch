@@ -1,4 +1,4 @@
-Subject: [PATCH 4/6] HID: appletb-kbd: leave the mode alone on runtime suspend
+Subject: [PATCH 4/7] HID: appletb-kbd: leave the mode alone on runtime suspend
 
 The HID core calls a driver's suspend callback for runtime (auto) suspend
 as well as for system sleep. appletb_kbd_suspend() switched the Touch Bar

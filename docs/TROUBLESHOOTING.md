@@ -19,6 +19,7 @@ Each `[FAIL]` line names the scenario and points to a section below.
 - [The bar is dim after boot](#the-bar-is-dim-after-boot)
 - [The bar stops responding, Fn freezes the system, or suspend hangs (on battery)](#the-bar-stops-responding-fn-freezes-the-system-or-suspend-hangs-on-battery)
 - [The bar is dark after suspend](#the-bar-is-dark-after-suspend)
+- [The laptop wakes by itself right after suspending](#the-laptop-wakes-by-itself-right-after-suspending)
 - [The laptop does not wake from suspend](#the-laptop-does-not-wake-from-suspend)
 - [The bar switches off by itself](#the-bar-switches-off-by-itself)
 - [Automatic screen brightness stopped working](#automatic-screen-brightness-stopped-working)
@@ -175,14 +176,14 @@ If the build fails, see the next section.
 Read the build log. DKMS prints its path when a build fails; it is normally:
 
 ```
-sudo cat /var/lib/dkms/t1-touchbar/0.1.1/build/make.log
+sudo cat /var/lib/dkms/t1-touchbar/0.1.2/build/make.log
 ```
 
 Messages from `prepare.sh` (the download and patch step) are in that log too.
 Running the step by hand shows them directly:
 
 ```
-sudo /usr/src/t1-touchbar-0.1.1/prepare.sh $(uname -r)
+sudo /usr/src/t1-touchbar-0.1.2/prepare.sh $(uname -r)
 ```
 
 | Message | Cause and fix |
@@ -197,8 +198,8 @@ sudo /usr/src/t1-touchbar-0.1.1/prepare.sh $(uname -r)
 To pass `T1TB_KSRC_VERSION` to DKMS:
 
 ```
-sudo env T1TB_KSRC_VERSION=6.12.9 dkms build -m t1-touchbar -v 0.1.1 --force
-sudo dkms install -m t1-touchbar -v 0.1.1 --force
+sudo env T1TB_KSRC_VERSION=6.12.9 dkms build -m t1-touchbar -v 0.1.2 --force
+sudo dkms install -m t1-touchbar -v 0.1.2 --force
 ```
 
 ## The bar is dim after boot
@@ -235,6 +236,23 @@ If it still happens, look for a warning from the wake call:
 
 ```
 sudo dmesg | grep -i SOCW
+```
+
+## The laptop wakes by itself right after suspending
+
+Fixed in 0.1.2. With 0.1.1 the T1 woke the laptop a few seconds after every
+suspend (the keyboard backlight comes back on; with the lid closed it
+suspends and wakes in a loop). To confirm that the T1 is the source:
+
+```
+sudo grep -E '^(name|1-3) ' /sys/kernel/debug/wakeup_sources     # event_count grows per wake-up
+cat /sys/bus/usb/devices/1-3/power/wakeup                        # should read "disabled"
+```
+
+As a stop-gap until you update:
+
+```
+echo disabled | sudo tee /sys/bus/usb/devices/1-3/power/wakeup
 ```
 
 ## The laptop does not wake from suspend

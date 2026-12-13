@@ -1,0 +1,48 @@
+Subject: [PATCH 7/7] HID: appletb-kbd: do not let the T1 wake the system
+
+usbhid enables USB remote wakeup for keyboard interfaces, and the Touch Bar
+is one. Once the T1 has been told that the host is awake (SOCW(1), see the
+previous patch), it uses remote wakeup to bring the host back a few seconds
+after every system suspend. With the lid closed the machine then suspends
+and wakes in a loop:
+
+  22:56:46 PM: suspend entry (deep)
+  22:56:55 PM: suspend exit            (lid still closed)
+  22:57:19 PM: suspend entry (deep)
+  22:57:27 PM: suspend exit
+
+/sys/kernel/debug/wakeup_sources counts one event on the iBridge USB device
+for each of these.
+
+Disable wakeup for the USB device when the driver binds on a T1 machine.
+The lid, the internal keyboard and the power button remain wake sources.
+
+This is likely a stand-in for the full handshake: the firmware also has
+SOCW(0) ("host goes to sleep"), which is not called yet.
+
+Tested on MacBookPro14,2, kernel 7.3.8: with wakeup disabled the machine
+stays asleep until woken by a key or the lid.
+
+SPDX-License-Identifier: GPL-2.0-only
+---
+--- a/drivers/hid/hid-appletb-kbd.c
++++ b/drivers/hid/hid-appletb-kbd.c
+@@ -567,6 +567,18 @@
+ 	INIT_DELAYED_WORK(&kbd->wake_work, appletb_kbd_wake_work);
+ 	appletb_kbd_find_soc(kbd);
+ 
++	/*
++	 * usbhid enables remote wakeup for keyboards. A T1 that has been told
++	 * the host is awake uses it to wake the host again a few seconds after
++	 * every system suspend, so do not let the T1 wake the system. The lid,
++	 * the internal keyboard and the power button still do.
++	 */
++	if (kbd->soc_handle && hid_is_usb(hdev)) {
++		struct usb_interface *intf = to_usb_interface(hdev->dev.parent);
++
++		device_set_wakeup_enable(&interface_to_usbdev(intf)->dev, false);
++	}
++
+ 	if (!appletb_kbd_attach_backlight(kbd))
+ 		schedule_delayed_work(&kbd->backlight_work,
+ 				      msecs_to_jiffies(APPLETB_KBD_BACKLIGHT_RETRY_MS));

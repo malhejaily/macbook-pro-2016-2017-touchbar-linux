@@ -1,4 +1,4 @@
-Subject: [PATCH 1/6] HID: appletb: add the T1 iBridge (05ac:8600)
+Subject: [PATCH 1/7] HID: appletb: add the T1 iBridge (05ac:8600)
 
 The Touch Bar of the 2016/2017 MacBook Pros is driven by the Apple T1,
 which shows up as the USB device 05ac:8600 "iBridge". Its HID interfaces

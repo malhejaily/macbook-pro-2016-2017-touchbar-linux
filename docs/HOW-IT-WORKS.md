@@ -13,6 +13,7 @@ Everything here was observed on a MacBookPro14,2 with kernel 7.3.8.
 - [Patch 0003: no mode switch in atomic context](#patch-0003-no-mode-switch-in-atomic-context)
 - [Patch 0004: no mode change on runtime suspend](#patch-0004-no-mode-change-on-runtime-suspend)
 - [Patch 0006: the wake handshake with the T1](#patch-0006-the-wake-handshake-with-the-t1)
+- [Patch 0007: the T1 must not wake the host](#patch-0007-the-t1-must-not-wake-the-host)
 - [Binding order and `hid-sensor-hub`](#binding-order-and-hid-sensor-hub)
 - [The build](#the-build)
 - [Upstreaming](#upstreaming)
@@ -259,6 +260,35 @@ The `DFU` methods are also the likely reason a T1 in recovery mode cannot be
 reached from Linux: the firmware has its own way of forcing the chip into
 update mode, which macOS uses. See
 [`T1-FIRMWARE-RECOVERY.md`](T1-FIRMWARE-RECOVERY.md).
+
+## Patch 0007: the T1 must not wake the host
+
+[`0007-HID-appletb-kbd-do-not-let-the-T1-wake-the-system.patch`](../patches/0007-HID-appletb-kbd-do-not-let-the-T1-wake-the-system.patch)
+
+`usbhid` enables USB remote wake-up for keyboard interfaces, and the Touch
+Bar's key interface is one. After patch 0006 the T1 knows the host is awake,
+and when the host then suspends without telling it (`SOCW(0)` is not called),
+the T1 wakes it up again within seconds:
+
+```
+22:56:46 PM: suspend entry (deep)
+22:56:55 PM: suspend exit            <- lid still closed
+22:57:19 PM: suspend entry (deep)
+22:57:27 PM: suspend exit
+```
+
+`/sys/kernel/debug/wakeup_sources` shows one event on the iBridge USB device
+(`1-3`) for each of these wake-ups.
+
+The patch calls `device_set_wakeup_enable(..., false)` on the USB device when
+the driver binds on a machine that has the `APP7777` ACPI device. To check:
+
+```
+cat /sys/bus/usb/devices/1-3/power/wakeup      # disabled
+```
+
+This is probably a stand-in for doing the handshake completely, with
+`SOCW(0)` before sleep.
 
 ## Binding order and `hid-sensor-hub`
 

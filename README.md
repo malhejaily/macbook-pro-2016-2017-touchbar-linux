@@ -5,7 +5,7 @@ whose Touch Bar is driven by the Apple **T1** chip.
 
 The Linux kernel already has Touch Bar drivers (`hid-appletb-kbd` and
 `hid-appletb-bl`), but they only recognise the later **T2** chip. This project
-adds six small patches for the T1 and packages the result with DKMS, so the
+adds seven small patches for the T1 and packages the result with DKMS, so the
 drivers are built for your kernel and rebuilt on every kernel update.
 
 | | |
@@ -110,7 +110,7 @@ sudo reboot
 
 `install.sh` asks for your password through `sudo`. It:
 
-1. copies the package to `/usr/src/t1-touchbar-0.1.1`;
+1. copies the package to `/usr/src/t1-touchbar-0.1.2`;
 2. installs `/etc/modprobe.d/t1-touchbar.conf` (a module load-order rule);
 3. masks `systemd-backlight@backlight:appletb_backlight.service`, so systemd
    does not restore an old "dim" or "off" level at boot;
@@ -123,7 +123,7 @@ If your distribution's kernel release string does not start with the upstream
 version (for example some Debian kernels), tell the build which source to use:
 
 ```
-sudo env T1TB_KSRC_VERSION=6.12.9 dkms build -m t1-touchbar -v 0.1.1
+sudo env T1TB_KSRC_VERSION=6.12.9 dkms build -m t1-touchbar -v 0.1.2
 ```
 
 ## Verify
@@ -233,7 +233,7 @@ cache in `/var/cache/t1-touchbar` can be deleted by hand.
 
 ## How it works
 
-Six patches on top of the in-tree drivers of your kernel:
+Seven patches on top of the in-tree drivers of your kernel:
 
 1. [`0001`](patches/0001-HID-appletb-add-the-T1-iBridge.patch) adds the T1's
    USB ID (`05ac:8600`) to `hid-appletb-kbd` and `hid-appletb-bl`. The T1
@@ -265,6 +265,10 @@ Six patches on top of the in-tree drivers of your kernel:
    system sleep and then sends the mode and brightness again. Without it the
    T1 keeps the bar dark after a suspend.
 
+7. [`0007`](patches/0007-HID-appletb-kbd-do-not-let-the-T1-wake-the-system.patch)
+   disables USB wake-up for the T1, which would otherwise wake the laptop
+   again right after every suspend.
+
 A `modprobe` rule makes `hid-appletb-bl` load before `hid-sensor-hub`, which
 would otherwise claim the shared interface.
 
@@ -272,6 +276,16 @@ would otherwise claim the shared interface.
 report descriptors of the T1.
 
 ## Changelog
+
+### 0.1.2
+
+- **Fixes the laptop waking itself a few seconds after every suspend.** With
+  0.1.1 the T1 is told that the host is awake after a sleep, and it then used
+  USB remote wake-up to bring the host back whenever it suspended, in a loop
+  if the lid was closed. The driver now switches off wake-up for the T1
+  ([`0007`](patches/0007-HID-appletb-kbd-do-not-let-the-T1-wake-the-system.patch)).
+  The lid, the keyboard and the power button still wake the laptop.
+  If you installed 0.1.1, update: `git pull && ./install.sh`, then reboot.
 
 ### 0.1.1
 

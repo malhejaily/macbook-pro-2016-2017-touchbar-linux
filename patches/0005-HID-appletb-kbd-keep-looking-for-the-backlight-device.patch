@@ -1,4 +1,4 @@
-Subject: [PATCH 5/6] HID: appletb-kbd: keep looking for the backlight device
+Subject: [PATCH 5/7] HID: appletb-kbd: keep looking for the backlight device
 
 The driver looks up the "appletb_backlight" device once, at probe, and runs
 without it if hid-appletb-bl has not registered it yet: no auto-dim, and the

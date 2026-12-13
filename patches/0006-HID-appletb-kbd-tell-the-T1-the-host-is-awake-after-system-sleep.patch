@@ -1,4 +1,4 @@
-Subject: [PATCH 6/6] HID: appletb-kbd: tell the T1 the host is awake after system sleep
+Subject: [PATCH 6/7] HID: appletb-kbd: tell the T1 the host is awake after system sleep
 
 On T1 MacBook Pros the Touch Bar stays dark after a resume from suspend.
 The drivers are bound and report the bar as on, the T1's camera works, and

@@ -1,4 +1,4 @@
-Subject: [PATCH 3/6] HID: appletb-kbd: do not switch modes from the input handler
+Subject: [PATCH 3/7] HID: appletb-kbd: do not switch modes from the input handler
 
 appletb_kbd_inp_event() called appletb_kbd_set_mode() directly when Fn was
 pressed or released. appletb_kbd_set_mode() starts with

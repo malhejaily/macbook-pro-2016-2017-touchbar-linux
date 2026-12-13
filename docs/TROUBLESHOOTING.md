@@ -16,6 +16,10 @@ Each `[FAIL]` line names the scenario and points to a section below.
 - [Fn does not switch to the function keys](#fn-does-not-switch-to-the-function-keys)
 - [It stopped working after a kernel update](#it-stopped-working-after-a-kernel-update)
 - [The build fails](#the-build-fails)
+- [The bar is dim after boot](#the-bar-is-dim-after-boot)
+- [The bar stops responding, Fn freezes the system, or suspend hangs (on battery)](#the-bar-stops-responding-fn-freezes-the-system-or-suspend-hangs-on-battery)
+- [The bar is dark after suspend](#the-bar-is-dark-after-suspend)
+- [The laptop does not wake from suspend](#the-laptop-does-not-wake-from-suspend)
 - [The bar switches off by itself](#the-bar-switches-off-by-itself)
 - [Automatic screen brightness stopped working](#automatic-screen-brightness-stopped-working)
 - [Collecting information for a bug report](#collecting-information-for-a-bug-report)
@@ -171,14 +175,14 @@ If the build fails, see the next section.
 Read the build log. DKMS prints its path when a build fails; it is normally:
 
 ```
-sudo cat /var/lib/dkms/t1-touchbar/0.1.0/build/make.log
+sudo cat /var/lib/dkms/t1-touchbar/0.1.1/build/make.log
 ```
 
 Messages from `prepare.sh` (the download and patch step) are in that log too.
 Running the step by hand shows them directly:
 
 ```
-sudo /usr/src/t1-touchbar-0.1.0/prepare.sh $(uname -r)
+sudo /usr/src/t1-touchbar-0.1.1/prepare.sh $(uname -r)
 ```
 
 | Message | Cause and fix |
@@ -193,9 +197,65 @@ sudo /usr/src/t1-touchbar-0.1.0/prepare.sh $(uname -r)
 To pass `T1TB_KSRC_VERSION` to DKMS:
 
 ```
-sudo env T1TB_KSRC_VERSION=6.12.9 dkms build -m t1-touchbar -v 0.1.0 --force
-sudo dkms install -m t1-touchbar -v 0.1.0 --force
+sudo env T1TB_KSRC_VERSION=6.12.9 dkms build -m t1-touchbar -v 0.1.1 --force
+sudo dkms install -m t1-touchbar -v 0.1.1 --force
 ```
+
+## The bar is dim after boot
+
+Fixed in 0.1.1. Two things caused it: systemd restored the brightness level
+saved at the last shutdown (which may have been "dim" or "off"), and the key
+driver had started without its backlight partner, so nothing raised it again.
+Update and reinstall. To set the level by hand:
+
+```
+echo 2 | sudo tee /sys/class/backlight/appletb_backlight/brightness
+```
+
+## The bar stops responding, Fn freezes the system, or suspend hangs (on battery)
+
+All three are one bug in version 0.1.0, fixed in 0.1.1. With USB autosuspend
+enabled for the T1 (power-saving profiles do this on battery), the driver
+deadlocked the first time the T1's USB link went to sleep. To confirm:
+
+```
+cat /sys/bus/usb/devices/1-3/power/runtime_status      # "suspending" = stuck
+```
+
+A stuck system needs a reboot, and the shutdown may hang too; hold the power
+button if it does. Then update: `git pull && ./install.sh`, and reboot.
+
+## The bar is dark after suspend
+
+Fixed in 0.1.1. The T1 has to be told that the host is awake after a system
+sleep; version 0.1.0 did not do that, and the bar stayed dark until a reboot
+while every setting read "on". Update and reinstall.
+
+If it still happens, look for a warning from the wake call:
+
+```
+sudo dmesg | grep -i SOCW
+```
+
+## The laptop does not wake from suspend
+
+This is outside the Touch Bar driver, but anyone running Linux on these Macs
+meets it. What we found on a MacBookPro14,2 with kernel 7.3.8:
+
+- **The Apple SSD must not enter its deepest power state.** Otherwise the
+  laptop goes to sleep and never comes back. A udev rule fixes it:
+
+  ```
+  # /etc/udev/rules.d/99-nvme-no-d3cold.rules
+  ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}=="0x106b", ATTR{device}=="0x2003", ATTR{d3cold_allowed}="0"
+  ```
+
+- **The Thunderbolt controllers often fail to resume**, and the kernel can
+  stall or crash while trying to recover them. We do not have a reliable fix
+  for this yet.
+- **Version 0.1.0 of this package could itself block suspend** on battery
+  (see [above](#the-bar-stops-responding-fn-freezes-the-system-or-suspend-hangs-on-battery)).
+  Update to 0.1.1.
 
 ## The bar switches off by itself
 

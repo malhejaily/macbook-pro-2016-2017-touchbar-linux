@@ -1,0 +1,156 @@
+Subject: [PATCH 6/6] HID: appletb-kbd: tell the T1 the host is awake after system sleep
+
+On T1 MacBook Pros the Touch Bar stays dark after a resume from suspend.
+The drivers are bound and report the bar as on, the T1's camera works, and
+mode and brightness requests are accepted without error, but nothing is
+displayed until the next reboot.
+
+The firmware describes the T1 as ACPI device APP7777
+(\_SB.PCI0.XHC1.RHUB.ASOC) with a method SOCW:
+
+  SOCW(0): MBOX(1)             host goes to sleep
+  SOCW(1): MBOX(6), MBOX(2)    host is awake
+
+MBOX() passes the command to the embedded controller and then does a GPIO
+handshake with the T1. Nothing in Linux calls it, so after a sleep the T1
+still considers the host asleep.
+
+Look the device up at probe and call SOCW(1) on resume from system sleep,
+then send the mode and the brightness again shortly afterwards, when all
+interfaces of the USB device are back. Machines without APP7777 (T2) are
+not affected.
+
+Tested on MacBookPro14,2, kernel 7.3.8: with the bar dark after resume,
+SOCW(1) returned 0 and the bar lit up once mode and brightness were sent.
+
+SPDX-License-Identifier: GPL-2.0-only
+---
+--- a/drivers/hid/hid-appletb-kbd.c
++++ b/drivers/hid/hid-appletb-kbd.c
+@@ -9,6 +9,7 @@
+ 
+ #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+ 
++#include <linux/acpi.h>
+ #include <linux/hid.h>
+ #include <linux/usb.h>
+ #include <linux/input.h>
+@@ -67,6 +68,8 @@
+ 	struct work_struct fn_work;
+ 	struct delayed_work backlight_work;
+ 	unsigned int backlight_tries;
++	struct delayed_work wake_work;
++	acpi_handle soc_handle;
+ 	bool fn_held;
+ 	bool fn_active;
+ 	bool sleeping;
+@@ -428,6 +431,65 @@
+ 	return false;
+ }
+ 
++/*
++ * T1 machines: the firmware describes the T1 as ACPI device APP7777 with a
++ * method SOCW ("SoC wake"). SOCW(1) tells the T1 that the host is awake. After
++ * a system sleep the T1 keeps the Touch Bar dark, and ignores mode and
++ * brightness requests, until it has been called.
++ */
++#define APPLETB_KBD_SOC_ACPI_HID	"APP7777"
++#define APPLETB_KBD_WAKE_DELAY_MS	500
++
++static void appletb_kbd_find_soc(struct appletb_kbd *kbd)
++{
++	struct acpi_device *adev;
++
++	adev = acpi_dev_get_first_match_dev(APPLETB_KBD_SOC_ACPI_HID, NULL, -1);
++	if (!adev)
++		return;
++
++	if (acpi_has_method(adev->handle, "SOCW"))
++		kbd->soc_handle = adev->handle;
++	acpi_dev_put(adev);
++}
++
++static void appletb_kbd_soc_wake(struct appletb_kbd *kbd)
++{
++	union acpi_object arg = { .integer = { ACPI_TYPE_INTEGER, 1 } };
++	struct acpi_object_list args = { 1, &arg };
++	unsigned long long ret = 0;
++	acpi_status status;
++
++	if (!kbd->soc_handle)
++		return;
++
++	status = acpi_evaluate_integer(kbd->soc_handle, "SOCW", &args, &ret);
++	if (ACPI_FAILURE(status) || ret)
++		pr_warn("hid-appletb-kbd: SOCW(1) failed: %s, result %llu\n",
++			acpi_format_exception(status), ret);
++}
++
++/*
++ * Runs shortly after a system resume, once every interface of the USB device
++ * is back: send the mode again and switch the display back on.
++ */
++static void appletb_kbd_wake_work(struct work_struct *work)
++{
++	struct appletb_kbd *kbd = container_of(to_delayed_work(work),
++					       struct appletb_kbd, wake_work);
++	struct backlight_device *bd = READ_ONCE(kbd->backlight_dev);
++
++	appletb_kbd_set_mode(kbd, kbd->current_mode);
++
++	if (bd) {
++		kbd->has_dimmed = false;
++		kbd->has_turned_off = false;
++		backlight_device_set_brightness(bd, 2);
++		mod_delayed_work(system_dfl_wq, &kbd->inactivity_work,
++				 secs_to_jiffies(appletb_tb_dim_timeout));
++	}
++}
++
+ #define APPLETB_KBD_BACKLIGHT_RETRY_MS	500
+ #define APPLETB_KBD_BACKLIGHT_TRIES	20
+ 
+@@ -502,6 +564,8 @@
+ 	INIT_DELAYED_WORK(&kbd->inactivity_work, appletb_inactivity_work);
+ 	INIT_WORK(&kbd->restore_brightness_work, appletb_restore_brightness_work);
+ 	INIT_DELAYED_WORK(&kbd->backlight_work, appletb_kbd_backlight_work);
++	INIT_DELAYED_WORK(&kbd->wake_work, appletb_kbd_wake_work);
++	appletb_kbd_find_soc(kbd);
+ 
+ 	if (!appletb_kbd_attach_backlight(kbd))
+ 		schedule_delayed_work(&kbd->backlight_work,
+@@ -540,6 +604,7 @@
+ 	hid_hw_close(hdev);
+ stop_hw:
+ 	hid_hw_stop(hdev);
++	cancel_delayed_work_sync(&kbd->wake_work);
+ 	cancel_delayed_work_sync(&kbd->backlight_work);
+ 	cancel_delayed_work_sync(&kbd->inactivity_work);
+ 	cancel_work_sync(&kbd->restore_brightness_work);
+@@ -560,6 +625,7 @@
+ 	hid_hw_close(hdev);
+ 	hid_hw_stop(hdev);
+ 
++	cancel_delayed_work_sync(&kbd->wake_work);
+ 	cancel_delayed_work_sync(&kbd->backlight_work);
+ 	cancel_delayed_work_sync(&kbd->inactivity_work);
+ 	cancel_work_sync(&kbd->restore_brightness_work);
+@@ -580,6 +646,7 @@
+ 	if (PMSG_IS_AUTO(msg))
+ 		return 0;
+ 
++	cancel_delayed_work_sync(&kbd->wake_work);
+ 	cancel_work_sync(&kbd->fn_work);
+ 
+ 	/* If Fn is held, saved_mode already holds the mode to come back to. */
+@@ -603,7 +670,10 @@
+ 		return 0;
+ 	kbd->sleeping = false;
+ 
++	appletb_kbd_soc_wake(kbd);
+ 	appletb_kbd_set_mode(kbd, kbd->saved_mode);
++	schedule_delayed_work(&kbd->wake_work,
++			      msecs_to_jiffies(APPLETB_KBD_WAKE_DELAY_MS));
+ 
+ 	return 0;
+ }

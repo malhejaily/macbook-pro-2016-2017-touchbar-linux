@@ -107,6 +107,26 @@ if [[ -n $kbd_dev && -r $kbd_dev/mode ]]; then
 fi
 
 echo
+echo "USB power management"
+ibr=""
+for d in /sys/bus/usb/devices/*; do
+    [[ -r $d/idProduct && $(cat "$d/idVendor"):$(cat "$d/idProduct") == 05ac:8600 ]] && ibr=$d
+done
+if [[ -n $ibr ]]; then
+    rs=$(cat "$ibr/power/runtime_status" 2>/dev/null)
+    if [[ $rs == suspending || $rs == resuming ]]; then
+        sleep 2
+        rs=$(cat "$ibr/power/runtime_status" 2>/dev/null)
+    fi
+    if [[ $rs == suspending ]]; then
+        bad "the T1's USB link is stuck in '$rs' (driver deadlock of version 0.1.0)"
+        echo "         -> update to 0.1.1 and reboot; see docs/TROUBLESHOOTING.md"
+    else
+        ok "USB link state: $rs"
+    fi
+fi
+
+echo
 echo "Fn key"
 if grep -A4 'Name="Apple SPI Keyboard"' /proc/bus/input/devices 2>/dev/null | grep -q 'tbkbd'; then
     ok "the driver watches the internal keyboard (tbkbd handler attached)"

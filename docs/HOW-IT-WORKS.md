@@ -10,6 +10,9 @@ Everything here was observed on a MacBookPro14,2 with kernel 7.3.8.
 - [What the in-tree drivers do](#what-the-in-tree-drivers-do)
 - [Patch 0001: the device ID](#patch-0001-the-device-id)
 - [Patch 0002: the Fn key](#patch-0002-the-fn-key)
+- [Patch 0003: no mode switch in atomic context](#patch-0003-no-mode-switch-in-atomic-context)
+- [Patch 0004: no mode change on runtime suspend](#patch-0004-no-mode-change-on-runtime-suspend)
+- [Patch 0006: the wake handshake with the T1](#patch-0006-the-wake-handshake-with-the-t1)
 - [Binding order and `hid-sensor-hub`](#binding-order-and-hid-sensor-hub)
 - [The build](#the-build)
 - [Upstreaming](#upstreaming)
@@ -149,6 +152,114 @@ delivers a grabbed device's events only to the grabbing handle. Key remappers
 such as keyd work that way, so they hide Fn from the driver. This is not
 specific to the T1 or to this patch.
 
+## Patch 0003: no mode switch in atomic context
+
+[`0003-HID-appletb-kbd-do-not-switch-modes-from-the-input-handler.patch`](../patches/0003-HID-appletb-kbd-do-not-switch-modes-from-the-input-handler.patch)
+
+`appletb_kbd_set_mode()` begins with `hid_hw_power(hdev, PM_HINT_FULLON)`,
+which calls `usb_autopm_get_interface()`. If the iBridge is runtime suspended,
+that call waits for it to resume. The in-tree driver calls `set_mode` straight
+from its input handler's `event` callback when Fn changes state, and input
+handler callbacks run in atomic context. The result, seen on battery with USB
+autosuspend enabled:
+
+```
+BUG: scheduling while atomic: spi2/357/0x00000002
+ rpm_resume
+ __pm_runtime_resume
+ usb_autopm_get_interface
+ appletb_kbd_set_mode [hid_appletb_kbd]
+ input_handle_events_default
+ input_event
+ applespi_handle_keyboard_event [applespi]
+rcu: INFO: rcu_preempt detected stalls on CPUs/tasks
+```
+
+and a frozen machine. The call chain is the same for T2 machines; patch 0002
+is what made it reachable on the T1.
+
+The patch makes the handler record whether Fn is held and schedule a work
+item. The work item does the switch, and is cancelled on remove, on a failed
+probe and on suspend.
+
+## Patch 0004: no mode change on runtime suspend
+
+[`0004-HID-appletb-kbd-leave-the-mode-alone-on-runtime-suspend.patch`](../patches/0004-HID-appletb-kbd-leave-the-mode-alone-on-runtime-suspend.patch)
+
+The HID core calls a driver's `suspend` callback for runtime (auto) suspend
+as well as for system sleep. The in-tree `appletb_kbd_suspend()` switches the
+bar off in both cases, through `appletb_kbd_set_mode()`, and that function
+first asks the USB core to resume the device. During runtime suspend this is
+a request to resume the device from inside its own suspend callback:
+
+```
+kworker/u16:8+pm
+ rpm_resume
+ usb_autopm_get_interface
+ appletb_kbd_set_mode [hid_appletb_kbd]
+ appletb_kbd_suspend [hid_appletb_kbd]
+ hid_suspend
+ usb_suspend_both
+ usb_runtime_suspend
+ rpm_suspend
+```
+
+It waits for itself. `/sys/bus/usb/devices/1-3/power/runtime_status` then
+reads `suspending` for ever, every later Touch Bar request blocks behind it,
+and a system suspend hangs before reaching sleep. Patch 0003's bug is the
+same wait, hit from atomic context.
+
+USB autosuspend for the iBridge is off by default and is switched on by
+power-saving profiles (for example tuned's `powersave` on battery), which is
+why the problem does not show on AC power.
+
+The patch returns early for `PMSG_IS_AUTO(msg)` and remembers whether a
+system sleep is in progress, so `resume` only restores the mode after one.
+
+To check for the stuck state on an unpatched driver:
+
+```
+cat /sys/bus/usb/devices/1-3/power/runtime_status      # "suspending" = stuck
+```
+
+## Patch 0006: the wake handshake with the T1
+
+[`0006-HID-appletb-kbd-tell-the-T1-the-host-is-awake-after-system-sleep.patch`](../patches/0006-HID-appletb-kbd-tell-the-T1-the-host-is-awake-after-system-sleep.patch)
+
+After a resume from suspend the Touch Bar stayed dark until the next reboot,
+although everything looked healthy: both drivers bound, brightness and mode
+reading "on", the T1's camera streaming, and mode and brightness requests
+accepted without error.
+
+The Mac's firmware describes the T1 as an ACPI device, `APP7777`, at
+`\_SB.PCI0.XHC1.RHUB.ASOC`. No Linux driver binds to it. Decompiling the
+tables (`acpidump`, `iasl`) shows these methods:
+
+| Method | What it does |
+|---|---|
+| `SOCW(0)` | `MBOX(1)`: the host is going to sleep |
+| `SOCW(1)` | `MBOX(6)`, then `MBOX(2)`: the host is awake |
+| `MBOX(cmd)` | writes the command to the embedded controller, waits for it, then does a GPIO handshake with the T1 (timeouts of 1 s and 4 s) |
+| `FRST()` | resets the T1 through the embedded controller |
+| `FDFU()`, `DFU1()`, `DFU2()` | reset the T1 into DFU (firmware update) mode |
+
+So the operating system is expected to tell the T1 when the host sleeps and
+wakes. Linux never did, and after a sleep the T1 went on treating the host as
+asleep. Calling `SOCW(1)` by hand on a machine with the bar dark returned 0,
+and the bar lit up as soon as mode and brightness were sent again.
+
+The patch looks the device up when the driver is probed and, on resume from a
+system sleep, calls `SOCW(1)`, sets the mode, and half a second later (from a
+work item, when every interface of the USB device is back) sends the mode
+again and switches the backlight on. Machines without `APP7777`, such as the
+T2 models, are not affected. `SOCW(0)` is not called before sleep yet; only
+the wake call has been tested.
+
+The `DFU` methods are also the likely reason a T1 in recovery mode cannot be
+reached from Linux: the firmware has its own way of forcing the chip into
+update mode, which macOS uses. See
+[`T1-FIRMWARE-RECOVERY.md`](T1-FIRMWARE-RECOVERY.md).
+
 ## Binding order and `hid-sensor-hub`
 
 Interface 3 matches two drivers: `hid-sensor-hub`, because the interface has
@@ -168,8 +279,17 @@ Whenever something loads `hid-sensor-hub`, `modprobe` loads `hid-appletb-bl`
 first. On Fedora, dracut picks up both the rule and the module, so the order
 also holds inside the initramfs.
 
-`hid-appletb-kbd` already declares `MODULE_SOFTDEP("pre: hid_appletb_bl")`, so
-the backlight device exists by the time the keyboard driver looks for it.
+`hid-appletb-kbd` declares `MODULE_SOFTDEP("pre: hid_appletb_bl")`, but that
+only loads the backlight *module* first. Both functions are interfaces of one
+USB device on the T1, and interface 2 (keys) is probed before interface 3
+(backlight) every time the device is configured, so the keyboard driver's
+single lookup of `appletb_backlight` usually fails and it runs without
+auto-dim. Patch
+[`0005`](../patches/0005-HID-appletb-kbd-keep-looking-for-the-backlight-device.patch)
+makes it retry for ten seconds. Re-configuration is common: `usbmuxd`'s udev
+rule for `05ac:8600` (written for the T2) sets the configuration again at
+every boot.
+
 Interface 2 needs no rule: it is first bound by `hid-generic`, which the HID
 core automatically replaces when a specific driver appears.
 
@@ -204,7 +324,7 @@ kernels that patch `drivers/hid` heavily may not build this way.
 
 ## Upstreaming
 
-Both patches are small and self-contained, and the right long-term home for
+The patches are small and self-contained, and the right long-term home for
 them is the kernel itself. Once they are merged, a distribution only has to
 enable `CONFIG_HID_APPLETB_KBD` and `CONFIG_HID_APPLETB_BL`, and this package
 is no longer needed.
@@ -214,7 +334,10 @@ Open points before submitting:
 - testing on the other T1 models (MacBookPro13,2, 13,3 and 14,3);
 - a solution for the `hid-sensor-hub` conflict that does not rely on a
   userspace `modprobe` rule;
-- suspend and resume testing.
+- whether `SOCW(0)` should be called before sleep, and hibernation testing.
+
+Patches 0003 and 0004 fix bugs that also exist for T2 machines and could be
+submitted on their own.
 
 ## Prior work
 

@@ -1,0 +1,136 @@
+Subject: [PATCH 5/6] HID: appletb-kbd: keep looking for the backlight device
+
+The driver looks up the "appletb_backlight" device once, at probe, and runs
+without it if hid-appletb-bl has not registered it yet: no auto-dim, and the
+brightness is never set. The module soft dependency only makes sure
+hid-appletb-bl is loaded, not that it has probed.
+
+On T1 machines both functions are interfaces of one USB device. Whenever
+that device is (re)configured, the keyboard interface is probed before the
+display-control interface, so the lookup fails:
+
+  hid-appletb-kbd 0003:05AC:8600.0005: error -ENODEV: Failed to get backlight device
+
+This happens on every boot where something re-sets the configuration (for
+example usbmuxd's udev rule for 05ac:8600) and after a re-enumeration.
+
+Retry the lookup from a delayed work item for up to ten seconds.
+
+Seen on MacBookPro14,2 (T1), kernel 7.3.8.
+
+SPDX-License-Identifier: GPL-2.0-only
+---
+--- a/drivers/hid/hid-appletb-kbd.c
++++ b/drivers/hid/hid-appletb-kbd.c
+@@ -65,6 +65,8 @@
+ 	struct delayed_work inactivity_work;
+ 	struct work_struct restore_brightness_work;
+ 	struct work_struct fn_work;
++	struct delayed_work backlight_work;
++	unsigned int backlight_tries;
+ 	bool fn_held;
+ 	bool fn_active;
+ 	bool sleeping;
+@@ -426,6 +428,45 @@
+ 	return false;
+ }
+ 
++#define APPLETB_KBD_BACKLIGHT_RETRY_MS	500
++#define APPLETB_KBD_BACKLIGHT_TRIES	20
++
++static bool appletb_kbd_attach_backlight(struct appletb_kbd *kbd)
++{
++	struct backlight_device *bd;
++
++	bd = backlight_device_get_by_name("appletb_backlight");
++	if (!bd)
++		return false;
++
++	backlight_device_set_brightness(bd, 2);
++	WRITE_ONCE(kbd->backlight_dev, bd);
++	mod_delayed_work(system_dfl_wq, &kbd->inactivity_work,
++			 secs_to_jiffies(appletb_tb_dim_timeout));
++	return true;
++}
++
++/*
++ * The backlight device belongs to hid-appletb-bl. On T1 machines it sits on
++ * a later interface of the same USB device, so it is routinely probed after
++ * this driver. Keep looking for a while instead of running without it.
++ */
++static void appletb_kbd_backlight_work(struct work_struct *work)
++{
++	struct appletb_kbd *kbd = container_of(to_delayed_work(work),
++					       struct appletb_kbd,
++					       backlight_work);
++
++	if (appletb_kbd_attach_backlight(kbd))
++		return;
++
++	if (++kbd->backlight_tries < APPLETB_KBD_BACKLIGHT_TRIES)
++		schedule_delayed_work(&kbd->backlight_work,
++				      msecs_to_jiffies(APPLETB_KBD_BACKLIGHT_RETRY_MS));
++	else
++		pr_warn("hid-appletb-kbd: no backlight device, auto-dim disabled\n");
++}
++
+ static int appletb_kbd_probe(struct hid_device *hdev, const struct hid_device_id *id)
+ {
+ 	struct appletb_kbd *kbd;
+@@ -458,17 +499,13 @@
+ 		goto stop_hw;
+ 	}
+ 
+-	kbd->backlight_dev = backlight_device_get_by_name("appletb_backlight");
+-	if (!kbd->backlight_dev) {
+-		dev_err_probe(dev, -ENODEV, "Failed to get backlight device\n");
+-	} else {
+-		backlight_device_set_brightness(kbd->backlight_dev, 2);
+-		INIT_DELAYED_WORK(&kbd->inactivity_work, appletb_inactivity_work);
+-		INIT_WORK(&kbd->restore_brightness_work,
+-			  appletb_restore_brightness_work);
+-		mod_delayed_work(system_dfl_wq, &kbd->inactivity_work,
+-				 secs_to_jiffies(appletb_tb_dim_timeout));
+-	}
++	INIT_DELAYED_WORK(&kbd->inactivity_work, appletb_inactivity_work);
++	INIT_WORK(&kbd->restore_brightness_work, appletb_restore_brightness_work);
++	INIT_DELAYED_WORK(&kbd->backlight_work, appletb_kbd_backlight_work);
++
++	if (!appletb_kbd_attach_backlight(kbd))
++		schedule_delayed_work(&kbd->backlight_work,
++				      msecs_to_jiffies(APPLETB_KBD_BACKLIGHT_RETRY_MS));
+ 
+ 	INIT_WORK(&kbd->fn_work, appletb_kbd_fn_work);
+ 
+@@ -503,11 +540,11 @@
+ 	hid_hw_close(hdev);
+ stop_hw:
+ 	hid_hw_stop(hdev);
+-	if (kbd->backlight_dev) {
+-		cancel_delayed_work_sync(&kbd->inactivity_work);
+-		cancel_work_sync(&kbd->restore_brightness_work);
++	cancel_delayed_work_sync(&kbd->backlight_work);
++	cancel_delayed_work_sync(&kbd->inactivity_work);
++	cancel_work_sync(&kbd->restore_brightness_work);
++	if (kbd->backlight_dev)
+ 		put_device(&kbd->backlight_dev->dev);
+-	}
+ 	return ret;
+ }
+ 
+@@ -523,11 +560,11 @@
+ 	hid_hw_close(hdev);
+ 	hid_hw_stop(hdev);
+ 
+-	if (kbd->backlight_dev) {
+-		cancel_delayed_work_sync(&kbd->inactivity_work);
+-		cancel_work_sync(&kbd->restore_brightness_work);
++	cancel_delayed_work_sync(&kbd->backlight_work);
++	cancel_delayed_work_sync(&kbd->inactivity_work);
++	cancel_work_sync(&kbd->restore_brightness_work);
++	if (kbd->backlight_dev)
+ 		put_device(&kbd->backlight_dev->dev);
+-	}
+ }
+ 
+ static int appletb_kbd_suspend(struct hid_device *hdev, pm_message_t msg)

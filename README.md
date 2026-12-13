@@ -5,14 +5,14 @@ whose Touch Bar is driven by the Apple **T1** chip.
 
 The Linux kernel already has Touch Bar drivers (`hid-appletb-kbd` and
 `hid-appletb-bl`), but they only recognise the later **T2** chip. This project
-adds two small patches for the T1 and packages the result with DKMS, so the
+adds six small patches for the T1 and packages the result with DKMS, so the
 drivers are built for your kernel and rebuilt on every kernel update.
 
 | | |
 |---|---|
-| **What works** | Touch Bar lights up; media and brightness keys; Esc and F1–F12 while Fn is held; automatic dimming; mode and brightness control from sysfs |
+| **What works** | Touch Bar lights up; media and brightness keys; Esc and F1–F12 while Fn is held; automatic dimming; mode and brightness control from sysfs; the bar comes back after suspend |
 | **What does not** | Ambient light sensor (see [Limitations](#limitations)); Touch ID; custom graphics on the bar |
-| **Tested on** | MacBookPro14,2 (13-inch, 2017), Fedora 45, kernel 7.3.8 |
+| **Tested on** | MacBookPro14,2 (13-inch, 2017), Fedora 45, kernel 7.3.8, on AC and on battery |
 | **Expected to work, untested** | MacBookPro13,2, 13,3 and 14,3; other distributions with DKMS |
 | **License** | GPL-2.0 |
 
@@ -30,6 +30,7 @@ driver handles it.
 - [Uninstall](#uninstall)
 - [Limitations](#limitations)
 - [How it works](#how-it-works)
+- [Changelog](#changelog)
 - [Credits and license](#credits-and-license)
 
 More detail is in [`docs/`](docs):
@@ -109,9 +110,11 @@ sudo reboot
 
 `install.sh` asks for your password through `sudo`. It:
 
-1. copies the package to `/usr/src/t1-touchbar-0.1.0`;
+1. copies the package to `/usr/src/t1-touchbar-0.1.1`;
 2. installs `/etc/modprobe.d/t1-touchbar.conf` (a module load-order rule);
-3. runs `dkms add`, `dkms build` and `dkms install`.
+3. masks `systemd-backlight@backlight:appletb_backlight.service`, so systemd
+   does not restore an old "dim" or "off" level at boot;
+4. runs `dkms add`, `dkms build` and `dkms install`.
 
 DKMS then rebuilds the drivers automatically whenever a new kernel is
 installed.
@@ -120,7 +123,7 @@ If your distribution's kernel release string does not start with the upstream
 version (for example some Debian kernels), tell the build which source to use:
 
 ```
-sudo env T1TB_KSRC_VERSION=6.12.9 dkms build -m t1-touchbar -v 0.1.0
+sudo env T1TB_KSRC_VERSION=6.12.9 dkms build -m t1-touchbar -v 0.1.1
 ```
 
 ## Verify
@@ -204,7 +207,8 @@ Any key press or trackpad touch wakes the bar after it has dimmed.
 sudo reboot
 ```
 
-This removes the DKMS package, the modules and the modprobe rule. The download
+This removes the DKMS package, the modules and the modprobe rule, and unmasks
+the systemd backlight service. The download
 cache in `/var/cache/t1-touchbar` can be deleted by hand.
 
 ## Limitations
@@ -221,11 +225,15 @@ cache in `/var/cache/t1-touchbar` can be deleted by hand.
   [`TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md#fn-does-not-switch-to-the-function-keys).
 - **Tested on one machine.** Reports from the other T1 models, other
   distributions and other kernel versions are welcome.
-- **Suspend and resume** have not been tested.
+- **Suspend** is tested as far as the Touch Bar goes: it is blanked before a
+  system sleep and restored after it. Getting these Macs to suspend and
+  resume at all needs more than this package; see
+  [`TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md#the-laptop-does-not-wake-from-suspend).
+  Hibernation has not been tested.
 
 ## How it works
 
-Two patches on top of the in-tree drivers of your kernel:
+Six patches on top of the in-tree drivers of your kernel:
 
 1. [`0001`](patches/0001-HID-appletb-add-the-T1-iBridge.patch) adds the T1's
    USB ID (`05ac:8600`) to `hid-appletb-kbd` and `hid-appletb-bl`. The T1
@@ -236,11 +244,67 @@ Two patches on top of the in-tree drivers of your kernel:
    Fn key. The in-tree driver only watches Apple USB keyboards, which is what
    T2 Macs have.
 
+3. [`0003`](patches/0003-HID-appletb-kbd-do-not-switch-modes-from-the-input-handler.patch)
+   moves the Fn layout switch out of the keyboard's input handler into a work
+   item. Switching wakes the T1's USB link first, which can sleep, and an
+   input handler must not sleep. Without this, pressing Fn while the link is
+   runtime suspended freezes the system.
+
+4. [`0004`](patches/0004-HID-appletb-kbd-leave-the-mode-alone-on-runtime-suspend.patch)
+   stops the driver from changing the bar's mode when the T1's USB link is
+   merely runtime suspended. Doing so deadlocked: the suspend routine asked
+   to resume the device it was suspending.
+
+5. [`0005`](patches/0005-HID-appletb-kbd-keep-looking-for-the-backlight-device.patch)
+   makes the key driver retry its lookup of the backlight device. On the T1
+   the backlight interface is probed after the key interface, so a single
+   lookup at start-up usually fails.
+
+6. [`0006`](patches/0006-HID-appletb-kbd-tell-the-T1-the-host-is-awake-after-system-sleep.patch)
+   calls the T1's ACPI method `SOCW(1)` ("host is awake") on resume from
+   system sleep and then sends the mode and brightness again. Without it the
+   T1 keeps the bar dark after a suspend.
+
 A `modprobe` rule makes `hid-appletb-bl` load before `hid-sensor-hub`, which
 would otherwise claim the shared interface.
 
 [`HOW-IT-WORKS.md`](docs/HOW-IT-WORKS.md) has the details, including the HID
 report descriptors of the T1.
+
+## Changelog
+
+### 0.1.1
+
+**If you installed 0.1.0, update:** `git pull && ./install.sh`, then reboot.
+Version 0.1.0 can hang the Touch Bar, freeze the system and block suspend
+when the laptop runs on battery with a power-saving profile, because that is
+when USB autosuspend is enabled for the T1.
+
+- **Fixes a deadlock when the T1's USB link is runtime suspended.** The
+  driver's suspend routine tried to wake the link it was suspending and never
+  returned. Afterwards the Touch Bar stopped responding and system suspend
+  hung
+  ([`0004`](patches/0004-HID-appletb-kbd-leave-the-mode-alone-on-runtime-suspend.patch)).
+- **Fixes a system freeze when Fn was pressed in that state.** The Fn handler
+  switched the bar's layout from a context where the kernel must not wait; it
+  now hands the switch to a work item
+  ([`0003`](patches/0003-HID-appletb-kbd-do-not-switch-modes-from-the-input-handler.patch)).
+- **The Touch Bar now comes back after suspend.** It used to stay dark until
+  a reboot. The T1 has to be told that the host is awake, through a firmware
+  (ACPI) method that nothing in Linux called
+  ([`0006`](patches/0006-HID-appletb-kbd-tell-the-T1-the-host-is-awake-after-system-sleep.patch)).
+- **Fixes a dim or dark bar after boot.** The key driver gave up if the
+  backlight driver had not started yet, which is the normal order on the T1;
+  it now keeps looking for it
+  ([`0005`](patches/0005-HID-appletb-kbd-keep-looking-for-the-backlight-device.patch)).
+  The installer also stops systemd from saving and restoring the bar's
+  brightness across reboots.
+- `install.sh` now removes older installed versions of the package first.
+
+### 0.1.0
+
+- First release: T1 device ID, Fn switching through the SPI keyboard, DKMS
+  packaging.
 
 ## Credits and license
 

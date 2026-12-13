@@ -1,4 +1,4 @@
-Subject: [PATCH 2/2] HID: appletb-kbd: watch the applespi keyboard for Fn
+Subject: [PATCH 2/6] HID: appletb-kbd: watch the applespi keyboard for Fn
 
 hid-appletb-kbd switches between the media and function key layouts when
 Fn is pressed on the internal keyboard, but it only attaches its input

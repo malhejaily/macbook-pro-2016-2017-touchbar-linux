@@ -1,0 +1,81 @@
+Subject: [PATCH 4/6] HID: appletb-kbd: leave the mode alone on runtime suspend
+
+The HID core calls a driver's suspend callback for runtime (auto) suspend
+as well as for system sleep. appletb_kbd_suspend() switched the Touch Bar
+off in both cases through appletb_kbd_set_mode(), which starts with
+hid_hw_power(hdev, PM_HINT_FULLON) and so calls usb_autopm_get_interface().
+During runtime suspend that is a request to resume the device that is
+being suspended, from inside its own suspend callback:
+
+  kworker/u16:8+pm
+   rpm_resume
+   __pm_runtime_resume
+   usb_autopm_get_interface
+   appletb_kbd_set_mode [hid_appletb_kbd]
+   appletb_kbd_suspend [hid_appletb_kbd]
+   hid_suspend
+   usb_suspend_both
+   usb_runtime_suspend
+   rpm_suspend
+   pm_runtime_work
+
+It never returns. The USB device stays in the "suspending" state, every
+later Touch Bar request (Fn, dimming, brightness) blocks behind it, and
+system suspend hangs waiting for the transition to finish. It needs USB
+autosuspend to be enabled for the iBridge, which power-saving profiles do
+on battery.
+
+Do nothing for runtime suspend: the Touch Bar keeps its layout and wakes
+the link on a touch. Only blank and restore the bar around system sleep.
+
+Seen on MacBookPro14,2 (T1), kernel 7.3.8, on battery with the tuned
+"powersave" profile.
+
+SPDX-License-Identifier: GPL-2.0-only
+---
+--- a/drivers/hid/hid-appletb-kbd.c
++++ b/drivers/hid/hid-appletb-kbd.c
+@@ -67,6 +67,7 @@
+ 	struct work_struct fn_work;
+ 	bool fn_held;
+ 	bool fn_active;
++	bool sleeping;
+ 	bool has_dimmed;
+ 	bool has_turned_off;
+ 	u8 saved_mode;
+@@ -533,6 +534,15 @@
+ {
+ 	struct appletb_kbd *kbd = hid_get_drvdata(hdev);
+ 
++	/*
++	 * Nothing to do for runtime (auto) suspend: the Touch Bar keeps showing
++	 * its layout and wakes the link up on a touch. Changing the mode here
++	 * would also deadlock, because appletb_kbd_set_mode() resumes the very
++	 * device that is in the middle of being runtime suspended.
++	 */
++	if (PMSG_IS_AUTO(msg))
++		return 0;
++
+ 	cancel_work_sync(&kbd->fn_work);
+ 
+ 	/* If Fn is held, saved_mode already holds the mode to come back to. */
+@@ -540,6 +550,7 @@
+ 		kbd->saved_mode = kbd->current_mode;
+ 	kbd->fn_active = false;
+ 	WRITE_ONCE(kbd->fn_held, false);
++	kbd->sleeping = true;
+ 
+ 	appletb_kbd_set_mode(kbd, APPLETB_KBD_MODE_OFF);
+ 
+@@ -550,6 +561,11 @@
+ {
+ 	struct appletb_kbd *kbd = hid_get_drvdata(hdev);
+ 
++	/* Runtime resume: the mode was not touched, see appletb_kbd_suspend(). */
++	if (!kbd->sleeping)
++		return 0;
++	kbd->sleeping = false;
++
+ 	appletb_kbd_set_mode(kbd, kbd->saved_mode);
+ 
+ 	return 0;

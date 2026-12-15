@@ -1,0 +1,253 @@
+Subject: [PATCH 8/8] HID: appletb-bl: expose the T1 ambient light sensor
+
+On the T1 the interface with the Touch Bar backlight reports is also a HID
+sensor hub (usage page 0x20) with one ambient light sensor: feature report
+1 holds the sensor properties, input report 1 the illuminance. Only one HID
+driver can bind the interface, so with hid-appletb-bl bound, hid-sensor-hub
+and hid-sensor-als cannot be used and the light sensor is lost.
+
+Register a small IIO light device from this driver when the interface has
+an illuminance input field. It is polled: a read puts the sensor in power
+state D0 if needed and fetches input report 1 with GET_REPORT. The sensor
+is left in its default "no events" reporting state, so it sends nothing on
+its own and the USB device can still autosuspend. The power state is set
+again after a system resume, and once more if a read times out.
+
+iio-sensor-proxy picks the device up as "iio-poll-als".
+
+Tested on a MacBookPro14,2: 13 lux in a lit room, 0 with the sensor
+covered, about 150 with a phone torch.
+---
+--- a/drivers/hid/hid-appletb-bl.c
++++ b/drivers/hid/hid-appletb-bl.c
+@@ -9,8 +9,13 @@
+ #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+ 
+ #include <linux/hid.h>
++#include <linux/hid-sensor-ids.h>
+ #include <linux/backlight.h>
++#include <linux/completion.h>
+ #include <linux/device.h>
++#include <linux/iio/iio.h>
++#include <linux/jiffies.h>
++#include <linux/mutex.h>
+ 
+ #include "hid-ids.h"
+ 
+@@ -36,6 +41,20 @@ struct appletb_bl {
+ 	struct backlight_device *bdev;
+ 
+ 	bool full_on;
++
++	/*
++	 * T1 only: the interface that carries the backlight reports is also a
++	 * HID sensor hub with one ambient light sensor. hid-sensor-hub cannot
++	 * bind while this driver owns the interface, so the sensor is exposed
++	 * here as a polled IIO light device.
++	 */
++	struct hid_device *hdev;
++	struct hid_field *als_illum_field, *als_power_field;
++	struct iio_dev *als_iio;
++	struct mutex als_lock;
++	struct completion als_done;
++	u32 als_illum;
++	bool als_powered;
+ };
+ 
+ static const u8 appletb_bl_brightness_map[] = {
+@@ -82,11 +101,158 @@ static int appletb_bl_set_brightness(str
+ 	return 0;
+ }
+ 
++/* Selector value of an enumerated HID sensor property, or -ENOENT */
++static int appletb_als_selector(struct hid_field *field, u32 usage)
++{
++	unsigned int i;
++
++	for (i = 0; i < field->maxusage; i++)
++		if (field->usage[i].hid == usage)
++			return field->logical_minimum + i;
++
++	return -ENOENT;
++}
++
++static int appletb_als_power_on(struct appletb_bl *bl)
++{
++	struct hid_report *report = bl->als_power_field->report;
++	int sel, ret;
++
++	sel = appletb_als_selector(bl->als_power_field,
++				   HID_USAGE_SENSOR_PROP_POWER_STATE_D0_FULL_POWER_ENUM);
++	if (sel < 0)
++		return sel;
++
++	/* The report holds other properties too: read them before writing */
++	hid_hw_request(bl->hdev, report, HID_REQ_GET_REPORT);
++	hid_hw_wait(bl->hdev);
++
++	ret = hid_set_field(bl->als_power_field, 0, sel);
++	if (ret)
++		return ret;
++
++	hid_hw_request(bl->hdev, report, HID_REQ_SET_REPORT);
++	hid_hw_wait(bl->hdev);
++
++	return 0;
++}
++
++static int appletb_als_sample(struct appletb_bl *bl)
++{
++	reinit_completion(&bl->als_done);
++	hid_hw_request(bl->hdev, bl->als_illum_field->report, HID_REQ_GET_REPORT);
++
++	if (!wait_for_completion_timeout(&bl->als_done, msecs_to_jiffies(1000)))
++		return -ETIMEDOUT;
++
++	return 0;
++}
++
++static int appletb_als_read_raw(struct iio_dev *indio_dev,
++				struct iio_chan_spec const *chan,
++				int *val, int *val2, long mask)
++{
++	struct appletb_bl *bl = *(struct appletb_bl **)iio_priv(indio_dev);
++	int ret, try;
++
++	if (mask != IIO_CHAN_INFO_PROCESSED)
++		return -EINVAL;
++
++	guard(mutex)(&bl->als_lock);
++
++	/* The sensor forgets its power state when the T1 sleeps: retry once */
++	for (try = 0; try < 2; try++) {
++		if (!bl->als_powered) {
++			ret = appletb_als_power_on(bl);
++			if (ret)
++				return ret;
++			bl->als_powered = true;
++		}
++
++		ret = appletb_als_sample(bl);
++		if (!ret)
++			break;
++		bl->als_powered = false;
++	}
++	if (ret)
++		return ret;
++
++	*val = bl->als_illum;
++
++	return IIO_VAL_INT;
++}
++
++static const struct iio_info appletb_als_info = {
++	.read_raw = appletb_als_read_raw,
++};
++
++static const struct iio_chan_spec appletb_als_channels[] = {
++	{
++		.type = IIO_LIGHT,
++		.info_mask_separate = BIT(IIO_CHAN_INFO_PROCESSED),
++	},
++};
++
++static int appletb_bl_event(struct hid_device *hdev, struct hid_field *field,
++			    struct hid_usage *usage, __s32 value)
++{
++	struct appletb_bl *bl = hid_get_drvdata(hdev);
++
++	if (!bl || !bl->als_iio || field != bl->als_illum_field)
++		return 0;
++
++	bl->als_illum = value;
++	complete(&bl->als_done);
++
++	return 1;
++}
++
++static void appletb_als_probe(struct appletb_bl *bl)
++{
++	struct hid_device *hdev = bl->hdev;
++	struct device *dev = &hdev->dev;
++	struct iio_dev *indio_dev;
++	int ret;
++
++	bl->als_illum_field = hid_find_field(hdev, HID_INPUT_REPORT,
++					     HID_USAGE_SENSOR_ALS,
++					     HID_USAGE_SENSOR_LIGHT_ILLUM);
++	bl->als_power_field = hid_find_field(hdev, HID_FEATURE_REPORT,
++					     HID_USAGE_SENSOR_ALS,
++					     HID_USAGE_SENSOR_PROP_POWER_STATE_D0_FULL_POWER_ENUM);
++	if (!bl->als_illum_field || !bl->als_power_field)
++		return;
++
++	indio_dev = devm_iio_device_alloc(dev, sizeof(bl));
++	if (!indio_dev)
++		return;
++
++	*(struct appletb_bl **)iio_priv(indio_dev) = bl;
++	indio_dev->name = "appletb-als";
++	indio_dev->info = &appletb_als_info;
++	indio_dev->modes = INDIO_DIRECT_MODE;
++	indio_dev->channels = appletb_als_channels;
++	indio_dev->num_channels = ARRAY_SIZE(appletb_als_channels);
++
++	/* The event handler looks at als_iio: set it before data can arrive */
++	bl->als_iio = indio_dev;
++
++	ret = iio_device_register(indio_dev);
++	if (ret) {
++		bl->als_iio = NULL;
++		hid_warn(hdev, "Failed to register ambient light sensor (%pe)\n",
++			 ERR_PTR(ret));
++	}
++}
++
+ static int appletb_bl_update_status(struct backlight_device *bdev)
+ {
+ 	struct appletb_bl *bl = bl_get_data(bdev);
+ 	u8 brightness;
+ 
++	/* Also called on system resume: the light sensor needs powering again */
++	bl->als_powered = false;
++
+ 	if (backlight_is_blank(bdev))
+ 		brightness = APPLETB_BL_OFF;
+ 	else
+@@ -140,6 +306,9 @@ static int appletb_bl_probe(struct hid_d
+ 
+ 	bl->aux1_field = aux1_field;
+ 	bl->brightness_field = brightness_field;
++	bl->hdev = hdev;
++	mutex_init(&bl->als_lock);
++	init_completion(&bl->als_done);
+ 
+ 	ret = appletb_bl_set_brightness(bl,
+ 		appletb_bl_brightness_map[(appletb_bl_def_brightness > 2) ? 2 : appletb_bl_def_brightness]);
+@@ -163,6 +332,8 @@ static int appletb_bl_probe(struct hid_d
+ 
+ 	hid_set_drvdata(hdev, bl);
+ 
++	appletb_als_probe(bl);
++
+ 	return 0;
+ 
+ close_hw:
+@@ -177,6 +348,9 @@ static void appletb_bl_remove(struct hid
+ {
+ 	struct appletb_bl *bl = hid_get_drvdata(hdev);
+ 
++	if (bl->als_iio)
++		iio_device_unregister(bl->als_iio);
++
+ 	appletb_bl_set_brightness(bl, APPLETB_BL_OFF);
+ 
+ 	hid_hw_close(hdev);
+@@ -197,6 +371,7 @@ static struct hid_driver appletb_bl_hid_
+ 	.id_table = appletb_bl_hid_ids,
+ 	.probe = appletb_bl_probe,
+ 	.remove = appletb_bl_remove,
++	.event = appletb_bl_event,
+ };
+ module_hid_driver(appletb_bl_hid_driver);
+ 

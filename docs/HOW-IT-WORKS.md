@@ -14,6 +14,7 @@ Everything here was observed on a MacBookPro14,2 with kernel 7.3.8.
 - [Patch 0004: no mode change on runtime suspend](#patch-0004-no-mode-change-on-runtime-suspend)
 - [Patch 0006: the wake handshake with the T1](#patch-0006-the-wake-handshake-with-the-t1)
 - [Patch 0007: the T1 must not wake the host](#patch-0007-the-t1-must-not-wake-the-host)
+- [Patch 0008: the ambient light sensor](#patch-0008-the-ambient-light-sensor)
 - [Binding order and `hid-sensor-hub`](#binding-order-and-hid-sensor-hub)
 - [The build](#the-build)
 - [Upstreaming](#upstreaming)
@@ -290,6 +291,45 @@ cat /sys/bus/usb/devices/1-3/power/wakeup      # disabled
 This is probably a stand-in for doing the handshake completely, with
 `SOCW(0)` before sleep.
 
+## Patch 0008: the ambient light sensor
+
+[`0008-HID-appletb-bl-expose-the-T1-ambient-light-sensor.patch`](../patches/0008-HID-appletb-bl-expose-the-T1-ambient-light-sensor.patch)
+
+Interface 3 carries two things (see the table above): the vendor collection
+with the backlight reports, and a standard HID sensor collection with one
+ambient light sensor. One HID driver binds one interface, so once
+`hid-appletb-bl` owns it, `hid-sensor-hub` and `hid-sensor-als` cannot.
+
+Instead of splitting the interface, the patch lets `hid-appletb-bl` serve the
+sensor too:
+
+| Report | Content used |
+|---|---|
+| Feature report 1 | the sensor properties; the driver changes only the **power state** (enumerated usage `0x200851`, "D0 full power") |
+| Input report 1 | sensor state (8 bits) and **illuminance** (32 bits, usage `0x2004d1`, logical range 0 to 5000) |
+
+- At probe the driver looks for the illuminance field and the power-state
+  field. If both exist it registers an IIO device named `appletb-als` with
+  one channel, `in_illuminance_input`.
+- A read sets power state D0 if that has not been done since the last
+  resume (after reading feature report 1 first, because the report holds
+  other properties that must be written back unchanged), then asks for input
+  report 1 with `GET_REPORT` and waits for it. The value arrives through the
+  driver's `.event` callback.
+- The sensor stays in its default "no events" reporting state. It never
+  sends data on its own, so it does not keep the T1's USB link busy.
+- The power state is set again after a system resume, and once more if a
+  read times out.
+
+`iio-sensor-proxy` recognises the device as a polled light sensor
+(`iio-poll-als`), which is all a desktop needs for automatic brightness.
+Measured on a MacBookPro14,2: about 13 in a lit room, 0 with the sensor
+covered, about 150 under a phone torch.
+
+The modules now need the kernel's IIO core (`industrialio`). For upstream
+this means a Kconfig dependency, or building the sensor part only when IIO
+is enabled.
+
 ## Binding order and `hid-sensor-hub`
 
 Interface 3 matches two drivers: `hid-sensor-hub`, because the interface has
@@ -323,9 +363,11 @@ every boot.
 Interface 2 needs no rule: it is first bound by `hid-generic`, which the HID
 core automatically replaces when a specific driver appears.
 
-The price is the ambient light sensor. A cleaner solution would let both
-functions share the interface, for example with a small parent driver that
-splits it into two virtual HID devices. That is future work.
+Up to 0.1.2 the price was the ambient light sensor. Since 0.1.3
+`hid-appletb-bl` serves the sensor as well, see
+[Patch 0008](#patch-0008-the-ambient-light-sensor). An alternative would be a
+small parent driver that splits the interface into two virtual HID devices,
+so that the generic `hid-sensor-hub` could keep the sensor.
 
 ## The build
 

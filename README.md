@@ -5,13 +5,13 @@ whose Touch Bar is driven by the Apple **T1** chip.
 
 The Linux kernel already has Touch Bar drivers (`hid-appletb-kbd` and
 `hid-appletb-bl`), but they only recognise the later **T2** chip. This project
-adds seven small patches for the T1 and packages the result with DKMS, so the
+adds eight small patches for the T1 and packages the result with DKMS, so the
 drivers are built for your kernel and rebuilt on every kernel update.
 
 | | |
 |---|---|
-| **What works** | Touch Bar lights up; media and brightness keys; Esc and F1–F12 while Fn is held; automatic dimming; mode and brightness control from sysfs; the bar comes back after suspend |
-| **What does not** | Ambient light sensor (see [Limitations](#limitations)); Touch ID; custom graphics on the bar |
+| **What works** | Touch Bar lights up; media and brightness keys; Esc and F1–F12 while Fn is held; automatic dimming; mode and brightness control from sysfs; the bar comes back after suspend and hibernation; the ambient light sensor (automatic screen brightness) |
+| **What does not** | Touch ID; custom graphics on the bar (see [Limitations](#limitations)) |
 | **Tested on** | MacBookPro14,2 (13-inch, 2017), Fedora 45, kernel 7.3.8, on AC and on battery |
 | **Expected to work, untested** | MacBookPro13,2, 13,3 and 14,3; other distributions with DKMS |
 | **License** | GPL-2.0 |
@@ -110,7 +110,7 @@ sudo reboot
 
 `install.sh` asks for your password through `sudo`. It:
 
-1. copies the package to `/usr/src/t1-touchbar-0.1.2`;
+1. copies the package to `/usr/src/t1-touchbar-0.1.3`;
 2. installs `/etc/modprobe.d/t1-touchbar.conf` (a module load-order rule);
 3. masks `systemd-backlight@backlight:appletb_backlight.service`, so systemd
    does not restore an old "dim" or "off" level at boot;
@@ -123,7 +123,7 @@ If your distribution's kernel release string does not start with the upstream
 version (for example some Debian kernels), tell the build which source to use:
 
 ```
-sudo env T1TB_KSRC_VERSION=6.12.9 dkms build -m t1-touchbar -v 0.1.2
+sudo env T1TB_KSRC_VERSION=6.12.9 dkms build -m t1-touchbar -v 0.1.3
 ```
 
 ## Verify
@@ -213,11 +213,16 @@ cache in `/var/cache/t1-touchbar` can be deleted by hand.
 
 ## Limitations
 
-- **Ambient light sensor.** On the T1, the light sensor and the Touch Bar's
-  display control share one HID interface, and only one driver can own it.
-  With this package installed, `hid-appletb-bl` owns it and the sensor is not
-  available, so automatic screen brightness does not work.
-- **Touch ID** is not supported. Nothing in this project touches it.
+- **Ambient light sensor: polled only.** On the T1, the light sensor and the
+  Touch Bar's display control share one HID interface, and only one driver
+  can own it. Since 0.1.3 `hid-appletb-bl` exposes the sensor itself, as an
+  IIO light device that is read on request (`in_illuminance_input`).
+  `iio-sensor-proxy` uses it for automatic screen brightness. There is no
+  IIO buffer or trigger, and the kernel's generic `hid-sensor-als` driver is
+  not involved.
+- **Touch ID** is not supported and is not expected to be. The T1 exposes no
+  fingerprint device to the host: capture and matching happen inside the
+  chip, behind Apple's private protocol.
 - **No custom graphics.** The T1 draws the bar itself; the host can only pick
   one of the built-in layouts listed under [Modes](#modes).
 - **Key remappers that grab the keyboard** (keyd and similar) stop the Fn
@@ -229,11 +234,11 @@ cache in `/var/cache/t1-touchbar` can be deleted by hand.
   system sleep and restored after it. Getting these Macs to suspend and
   resume at all needs more than this package; see
   [`TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md#the-laptop-does-not-wake-from-suspend).
-  Hibernation has not been tested.
+  The bar also came back after a hibernation (tested once, with 0.1.2).
 
 ## How it works
 
-Seven patches on top of the in-tree drivers of your kernel:
+Eight patches on top of the in-tree drivers of your kernel:
 
 1. [`0001`](patches/0001-HID-appletb-add-the-T1-iBridge.patch) adds the T1's
    USB ID (`05ac:8600`) to `hid-appletb-kbd` and `hid-appletb-bl`. The T1
@@ -269,6 +274,10 @@ Seven patches on top of the in-tree drivers of your kernel:
    disables USB wake-up for the T1, which would otherwise wake the laptop
    again right after every suspend.
 
+8. [`0008`](patches/0008-HID-appletb-bl-expose-the-T1-ambient-light-sensor.patch)
+   exposes the ambient light sensor, which sits on the same interface as the
+   display control, as a polled IIO light device.
+
 A `modprobe` rule makes `hid-appletb-bl` load before `hid-sensor-hub`, which
 would otherwise claim the shared interface.
 
@@ -276,6 +285,18 @@ would otherwise claim the shared interface.
 report descriptors of the T1.
 
 ## Changelog
+
+### 0.1.3
+
+- **The ambient light sensor is back.** Until now, installing this package
+  cost you the sensor, because it shares a HID interface with the Touch Bar's
+  display control. `hid-appletb-bl` now exposes it as an IIO light device
+  ([`0008`](patches/0008-HID-appletb-bl-expose-the-T1-ambient-light-sensor.patch)),
+  and `iio-sensor-proxy` picks it up, so automatic screen brightness works
+  again. The sensor is read on request and sends nothing by itself.
+  The modules now depend on the kernel's IIO core (`industrialio`), which
+  distribution kernels provide.
+  Tested on AC and on battery, after suspend and after a reboot.
 
 ### 0.1.2
 

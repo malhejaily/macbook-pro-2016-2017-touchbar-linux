@@ -176,14 +176,14 @@ If the build fails, see the next section.
 Read the build log. DKMS prints its path when a build fails; it is normally:
 
 ```
-sudo cat /var/lib/dkms/t1-touchbar/0.1.2/build/make.log
+sudo cat /var/lib/dkms/t1-touchbar/0.1.3/build/make.log
 ```
 
 Messages from `prepare.sh` (the download and patch step) are in that log too.
 Running the step by hand shows them directly:
 
 ```
-sudo /usr/src/t1-touchbar-0.1.2/prepare.sh $(uname -r)
+sudo /usr/src/t1-touchbar-0.1.3/prepare.sh $(uname -r)
 ```
 
 | Message | Cause and fix |
@@ -198,8 +198,8 @@ sudo /usr/src/t1-touchbar-0.1.2/prepare.sh $(uname -r)
 To pass `T1TB_KSRC_VERSION` to DKMS:
 
 ```
-sudo env T1TB_KSRC_VERSION=6.12.9 dkms build -m t1-touchbar -v 0.1.2 --force
-sudo dkms install -m t1-touchbar -v 0.1.2 --force
+sudo env T1TB_KSRC_VERSION=6.12.9 dkms build -m t1-touchbar -v 0.1.3 --force
+sudo dkms install -m t1-touchbar -v 0.1.3 --force
 ```
 
 ## The bar is dim after boot
@@ -291,11 +291,22 @@ To make it permanent, put `options hid-appletb-kbd autodim=N` in a file under
 
 ## Automatic screen brightness stopped working
 
-This is a known limitation, not a fault. The ambient light sensor shares a HID
-interface with the Touch Bar's display control, and this package gives that
-interface to `hid-appletb-bl`. See [Limitations](../README.md#limitations).
+Fixed in 0.1.3. The ambient light sensor shares a HID interface with the
+Touch Bar's display control, and up to 0.1.2 this package took the interface
+away from the sensor. Update with `git pull && ./install.sh` and reboot.
 
-To get the sensor back you have to give up the Touch Bar: `./install.sh --remove`.
+To check the sensor:
+
+```sh
+grep -l appletb-als /sys/bus/iio/devices/*/name        # the device exists
+cat /sys/bus/iio/devices/iio:device0/in_illuminance_input   # lux; use the device found above
+monitor-sensor                                         # from iio-sensor-proxy
+```
+
+The value should fall to about 0 when you cover the sensor next to the camera.
+If there is no `appletb-als` device, check that the display-control interface
+is bound to `hid-appletb-bl` (see
+[The bar stays dark](#the-bar-stays-dark)).
 
 ## Collecting information for a bug report
 
